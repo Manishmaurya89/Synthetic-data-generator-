@@ -1,10 +1,11 @@
 import argparse
 
-from document import MAX_PAGES, generate_document
+from document import DOCUMENT_TYPES, MAX_PAGES, document_stats, generate_document
 from generator import generate_sentences
 from models import choose_model, resolve_model
 from mixer import allocate_counts, mix_languages
-from output import save_txt, save_json, save_csv, save_pdf, save_document_json, save_document_pdf
+from exports import FORMATS as DOCUMENT_FORMATS, save_document
+from output import save_txt, save_json, save_csv, save_pdf
 from config import DEFAULT_MODEL, LANG_CODE_MAP, OUTPUT_DIR
 
 FORMATS = ("txt", "json", "csv", "pdf")
@@ -56,32 +57,33 @@ def describe_mix(mix):
     return " and ".join(f"{percent}% {LANG_CODE_MAP[code]}" for code, percent in mix.items())
 
 
-def run_document(mix, topic, pages, model):
-    print(f"\nWriting a {pages}-page {describe_mix(mix)} document about \"{topic}\"...")
+def run_document(mix, topic, pages, model, doc_type="article"):
+    noun = DOCUMENT_TYPES[doc_type]["noun"]
+    print(f"\nWriting a {pages}-page {describe_mix(mix)} {noun} about \"{topic}\"...")
 
     if pages > 10:
         print("Long documents take a while: roughly a minute a page with a mid-size model.")
 
-    document = generate_document(topic, pages, mix, model)
+    document = generate_document(topic, pages, mix, model, doc_type)
 
-    save_document_json(document)
-    save_document_pdf(document, next(iter(mix)))
+    save_document(document)
 
-    sections = document["sections"]
-    words = sum(len(p.split()) for section in sections for p in section["paragraphs"])
-    lists = sum(bool(section["list"]) for section in sections)
-    tables = sum(bool(section["table"]) for section in sections)
+    stats = document_stats(document)
+    unit = DOCUMENT_TYPES[doc_type]["unit"]
+    shown = ["sections", "words"]
+    shown += ["lists", "tables"] if DOCUMENT_TYPES[doc_type]["elements"] else []
+    shown += ["questions"] if unit == "pairs" else ["turns"] if unit == "turns" else []
 
-    counts = [(len(sections), "section"), (words, "word"), (lists, "list"), (tables, "table")]
-    summary = ", ".join(f"{n} {name}{'' if n == 1 else 's'}" for n, name in counts)
+    summary = ", ".join(f"{stats[key]} {key[:-1] if stats[key] == 1 else key}" for key in shown)
     print(f"\n\"{document['title']}\": {summary}")
 
     if len(mix) > 1:
+        sections = document["sections"]
         per_language = [
             f"{sum(section.get('language') == code for section in sections)} in {LANG_CODE_MAP[code]}" for code in mix
         ]
         print(f"Sections: {', '.join(per_language)}")
-    print(f"Saved document.json and document.pdf in {OUTPUT_DIR}")
+    print(f"Saved document.{', .'.join(DOCUMENT_FORMATS)} in {OUTPUT_DIR}")
 
 
 def to_int(value, min_value):
@@ -141,6 +143,15 @@ def parse_pages(value):
     return pages
 
 
+def parse_doc_type(text):
+    doc_type = text.strip().lower().replace("&", "")
+
+    if doc_type not in DOCUMENT_TYPES:
+        raise ValueError(f"Unknown document type: {text.strip()!r}. Choose one of: {', '.join(DOCUMENT_TYPES)}")
+
+    return doc_type
+
+
 def parse_topic(text):
     topic = text.strip()
 
@@ -192,7 +203,7 @@ def get_user_input():
 def ask_wants_document():
     print("\nWhat do you want to make?")
     print("  1. Sentence dataset: one sentence per line, as TXT, JSON, CSV or PDF")
-    print("  2. Document: a full article with headings, paragraphs, lists and tables, as JSON and PDF")
+    print("  2. Document: an article, report, story, Q&A or conversation, as PDF, Word, JSON and more")
 
     choice = input("Choice [1]: ").strip() or "1"
 
@@ -202,7 +213,24 @@ def ask_wants_document():
     return choice == "2"
 
 
+def ask_doc_type():
+    print("\nWhat kind of document?")
+    types = list(DOCUMENT_TYPES)
+
+    for number, key in enumerate(types, 1):
+        print(f"  {number}. {DOCUMENT_TYPES[key]['name']}: {DOCUMENT_TYPES[key]['description']}")
+
+    choice = input("Choice [1]: ").strip() or "1"
+
+    if choice not in [str(n) for n in range(1, len(types) + 1)]:
+        raise ValueError(f"Choose a number from 1 to {len(types)}, got: {choice!r}")
+
+    return types[int(choice) - 1]
+
+
 def get_document_input():
+    doc_type = ask_doc_type()
+
     print("\nSupported language codes:")
     print(", ".join(LANG_CODE_MAP.keys()))
 
@@ -217,7 +245,7 @@ def get_document_input():
     topic = parse_topic(input("Enter topic: "))
     pages = parse_pages(input(f"Number of pages [{DEFAULT_PAGES}]: ").strip() or DEFAULT_PAGES)
 
-    return mix, topic, pages
+    return mix, topic, pages, doc_type
 
 
 def document_settings_from_args(args):
@@ -225,8 +253,9 @@ def document_settings_from_args(args):
     mix = parse_document_languages(args.langs, percents)
     topic = parse_topic(args.topic)
     pages = parse_pages(args.pages or DEFAULT_PAGES)
+    doc_type = parse_doc_type(getattr(args, "doc_type", None) or "article")
 
-    return mix, topic, pages
+    return mix, topic, pages, doc_type
 
 
 def settings_from_args(args):
@@ -251,20 +280,21 @@ def parse_args():
                     "Run without options to answer the questions interactively.",
         epilog=f"Language codes: {', '.join(LANG_CODE_MAP)}. "
                'Examples: python main.py --langs hin,eng --mix 60,40 --samples 500 --topic "water cycle" --format json  |  '
-               'python main.py --format document --langs hin,eng --mix 50,50 --topic "water cycle" --pages 3'
+               'python main.py --format document --doc-type story --langs hin,eng --mix 50,50 --topic "water cycle" --pages 3'
     )
     parser.add_argument("--model", help=f"Ollama model to use (default: {DEFAULT_MODEL})")
     parser.add_argument("--langs", help="language codes, comma-separated, e.g. hin,eng")
     parser.add_argument("--samples", help="number of sentences to generate")
     parser.add_argument("--topic", help="what the sentences or document should be about")
-    parser.add_argument("--format", help=f"output format: {', '.join(FORMATS)}, or {DOCUMENT} for a structured article")
+    parser.add_argument("--format", help=f"output format: {', '.join(FORMATS)}, or {DOCUMENT} for a structured document")
     parser.add_argument("--mix", help="percentage per language in --langs order, e.g. 60,40 (default: even split); "
                                         "for a document, the share of sections")
     parser.add_argument("--pages", help=f"document length, about 400 words per page (default: {DEFAULT_PAGES})")
+    parser.add_argument("--doc-type", help=f"kind of document: {', '.join(DOCUMENT_TYPES)} (default: article)")
 
     args = parser.parse_args()
 
-    given = [args.langs, args.samples, args.topic, args.format, args.mix, args.pages]
+    given = [args.langs, args.samples, args.topic, args.format, args.mix, args.pages, args.doc_type]
 
     if all(value is None for value in given):
         return args
@@ -280,8 +310,8 @@ def parse_args():
         if None in (args.langs, args.samples, args.topic, args.format):
             parser.error("--langs, --samples, --topic and --format are all required to run without questions")
 
-        if args.pages is not None:
-            parser.error("--pages only applies to --format document")
+        if args.pages is not None or args.doc_type is not None:
+            parser.error("--pages and --doc-type only apply to --format document")
 
     return args
 
@@ -297,7 +327,8 @@ def main():
             print(f"Using local model: {model}")
 
             if parse_format(args.format, FORMATS + (DOCUMENT,)) == DOCUMENT:
-                run_document(*document_settings_from_args(args), model)
+                mix, topic, pages, doc_type = document_settings_from_args(args)
+                run_document(mix, topic, pages, model, doc_type)
             else:
                 run_system(*settings_from_args(args), model)
         else:
@@ -305,7 +336,8 @@ def main():
             print(f"Using local model: {model}")
 
             if ask_wants_document():
-                run_document(*get_document_input(), model)
+                mix, topic, pages, doc_type = get_document_input()
+                run_document(mix, topic, pages, model, doc_type)
             else:
                 run_system(*get_user_input(), model)
     except (RuntimeError, ValueError) as e:

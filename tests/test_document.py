@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -63,13 +64,19 @@ def fake_llm(monkeypatch):
 
 def test_length_scales_with_pages():
     assert [section_count(p) for p in (1, 2, 5, 10, 11, 30, 50)] == [4, 5, 8, 10, 11, 30, 50]
-    assert [paragraph_count(w) for w in (100, 160, 300, 800)] == [2, 2, 3, 5]
+    # A one-page document has four sections of about 100 words, so one paragraph each keeps it on one page
+    assert [paragraph_count(w) for w in (100, 160, 300, 800)] == [1, 2, 3, 5]
+    assert [document.pair_count(w) for w in (100, 300, 1000)] == [2, 4, 8]
+    assert [document.turn_count(w) for w in (100, 400, 1000)] == [3, 10, 14]
 
 
 def test_clean_text_fixes_punctuation_and_markdown():
     assert clean_text("पानी भाप बनता है。 **बादल** बनते हैं", "hin") == "पानी भाप बनता है। बादल बनते हैं"
     assert clean_text("  Water evaporates。\n Clouds form， then rain  ", "eng") == "Water evaporates. Clouds form, then rain"
     assert clean_text("## `Heading`", "eng") == "Heading"
+    assert clean_text("The tea plant, *Camellia sinensis*, grows here.", "eng") == "The tea plant, Camellia sinensis, grows here."
+    assert clean_text("It costs 5 * 3 rupees, or 2*x.", "eng") == "It costs 5 * 3 rupees, or 2*x."
+    assert clean_text("विकेंद्रीकरण होगा।। फिर", "hin") == "विकेंद्रीकरण होगा। फिर"
 
 
 def test_counts_sentences_in_any_script():
@@ -82,6 +89,7 @@ def test_finds_romanised_words_but_allows_names_and_acronyms():
     assert stray_latin_words("भारत में gió की गति तेज है, jiska उपयोग होता है।", "hin") == ["gió", "jiska"]
     assert stray_latin_words("न्यूटन (Newton) ने 14.4 GW और km, COVID-19 की बात की।", "hin") == []
     assert stray_latin_words("the water cycle", "eng") == []
+    assert stray_latin_words("பயிர்கள் monsoon-ஐ நம்பியுள்ளன, COVID-19 காலத்தில்", "tam") == ["monsoon"]
 
 
 def test_every_document_gets_a_list_and_a_table():
@@ -414,3 +422,166 @@ def test_short_sections_keep_two_thirds_of_their_words_beside_a_table(fake_llm):
     budget = {prompt.split('Write section ')[1].split(',')[0]: prompt.split("about ")[1].split(" words")[0]
               for prompt in calls[1:]}
     assert budget["1"] == "200" and budget["2"] == "134" and budget["3"] == "160"
+
+
+def qa_reply(prompt, sentence=ENGLISH, answer_sentences=3):
+    pairs = int(re.search(r"Write (\d+) questions", prompt).group(1))
+    return json.dumps({"pairs": [
+        {"question": f"Question {i + 1} about water?", "answer": " ".join([sentence] * answer_sentences)}
+        for i in range(pairs)
+    ]})
+
+
+def test_stories_have_scenes_without_tables_or_lists(fake_llm):
+    calls = fake_llm(outline(4, ["table", "list", "table", "none"]))
+    doc = generate_document("a lighthouse keeper", 1, "eng", "m", doc_type="story")
+
+    assert doc["type"] == "story"
+    assert "scene" in calls[0] and '"element"' not in calls[0]
+    assert all(s["table"] is None and s["list"] == [] for s in doc["sections"])
+    assert all('"items"' not in prompt and '"table"' not in prompt for prompt in calls[1:])
+    assert "dialogue" in calls[1]
+
+
+def test_reports_open_with_a_summary_and_close_with_recommendations(fake_llm):
+    calls = fake_llm(outline(4))
+    doc = generate_document("solar power in India", 1, "eng", "m", doc_type="report")
+
+    assert doc["type"] == "report"
+    assert "executive summary" in calls[0] and "recommendations" in calls[0]
+    assert "formal, neutral tone" in calls[1]
+
+
+def test_qa_sections_hold_question_and_answer_pairs(fake_llm):
+    fake_llm(outline(4), qa_reply)
+    doc = generate_document("water cycle", 1, "eng", "m", doc_type="qa")
+
+    assert doc["type"] == "qa"
+
+    for section in doc["sections"]:
+        assert section["paragraphs"] == [] and len(section["pairs"]) == 2
+        assert section["pairs"][0] == {"question": "Question 1 about water?", "answer": " ".join([ENGLISH] * 3)}
+
+
+def test_qa_retries_answers_that_are_one_sentence(fake_llm):
+    replies = iter([qa_reply("Write 2 questions", answer_sentences=1)])
+    calls = fake_llm(outline(4), lambda prompt: next(replies, None) or qa_reply(prompt))
+    doc = generate_document("water cycle", 1, "eng", "m", doc_type="qa")
+
+    assert len(calls) == 1 + 4 + 1
+    assert all(document.sentence_count(pair["answer"]) == 3 for pair in doc["sections"][0]["pairs"])
+
+
+def test_qa_answers_are_checked_for_language(fake_llm):
+    fake_llm(outline(4, title="जल चक्र", heading="भाग"), lambda prompt: qa_reply(prompt, ENGLISH))
+
+    with pytest.raises(ValueError, match="Hindi"):
+        generate_document("जल चक्र", 1, "hin", "m", doc_type="qa")
+
+
+def test_reports_progress_as_events(fake_llm):
+    fake_llm(outline(4, ["none", "table", "list", "none"]))
+    events = []
+    doc = generate_document("water cycle", 1, "eng", "m", progress=events.append)
+
+    assert [e["event"] for e in events] == ["outline"] + ["writing", "section"] * 4
+    assert events[0]["title"] == "The Water Cycle"
+    assert [s["element"] for s in events[0]["sections"]] == ["none", "table", "list", "none"]
+    assert events[2]["section"] == doc["sections"][0] and events[-1]["index"] == 3
+
+
+def test_the_command_line_still_prints_progress(fake_llm, capsys):
+    fake_llm(outline(4))
+    generate_document("water cycle", 1, "eng", "m")
+    out = capsys.readouterr().out
+
+    assert 'Outline ready: "The Water Cycle", 4 sections' in out
+    assert "Writing section 4 of 4: Section 4" in out
+
+
+def test_document_stats_count_questions_and_answers():
+    doc = {"sections": [
+        {"paragraphs": [], "list": [], "table": None,
+         "pairs": [{"question": "Why does it rain?", "answer": "Clouds get heavy. Drops fall."}]},
+        {"paragraphs": ["One two three."], "list": ["a"], "table": {"headers": ["x"], "rows": []}},
+    ]}
+
+    assert document.document_stats(doc) == {"sections": 2, "words": 12, "lists": 1, "tables": 1, "questions": 1,
+                                            "turns": 0}
+
+
+def test_retries_a_section_far_shorter_than_its_word_budget(fake_llm):
+    short = json.dumps({"paragraphs": ["Rain falls. Clouds form. Water moves."]})
+    replies = iter([short])
+    calls = fake_llm(outline(4), lambda prompt: next(replies, None) or section_reply(prompt))
+    doc = generate_document("water cycle", 1, "eng", "m")
+
+    assert len(calls) == 1 + 4 + 1
+    assert document.word_count(doc["sections"][0]["paragraphs"]) >= 70
+
+
+# Conversations
+
+SPEAKERS = [{"name": "Asha", "role": "a farmer"}, {"name": "Dr Rao", "role": "a soil scientist"}]
+
+
+def conversation_outline(count, speakers=SPEAKERS):
+    data = json.loads(outline(count))
+    data["speakers"] = speakers
+    return json.dumps(data)
+
+
+def turns_reply(prompt, names=("Asha", "Dr Rao"), sentence=ENGLISH):
+    turns = int(re.search(r"Write the next (\d+) turns", prompt).group(1))
+    return json.dumps({"turns": [
+        {"speaker": names[i % len(names)], "text": " ".join([sentence] * 2)} for i in range(turns)
+    ]})
+
+
+def test_conversations_have_named_speakers_who_take_turns(fake_llm):
+    calls = fake_llm(conversation_outline(4), turns_reply)
+    doc = generate_document("healthy soil", 1, "eng", "m", doc_type="conversation")
+
+    assert doc["type"] == "conversation" and doc["speakers"] == SPEAKERS
+    assert "Name 2 or 3 speakers" in calls[0] and '"element"' not in calls[0]
+    assert "Asha (a farmer), Dr Rao (a soil scientist)" in calls[1] and "nobody speaks twice in a row" in calls[1]
+
+    for section in doc["sections"]:
+        assert section["paragraphs"] == [] and section["table"] is None and section["list"] == []
+        assert [turn["speaker"] for turn in section["turns"]] == ["Asha", "Dr Rao", "Asha"]
+
+    assert document.document_stats(doc)["turns"] == 12
+
+
+def test_a_conversation_needs_at_least_two_speakers(fake_llm):
+    fake_llm(conversation_outline(4, SPEAKERS[:1]), turns_reply)
+
+    with pytest.raises(ValueError, match="could not plan"):
+        generate_document("healthy soil", 1, "eng", "m", doc_type="conversation")
+
+
+def test_retries_turns_by_unknown_speakers_or_only_one_speaker(fake_llm):
+    replies = iter([turns_reply("Write the next 3 turns", names=("Asha", "Narrator")),
+                    turns_reply("Write the next 3 turns", names=("Asha",))])
+    calls = fake_llm(conversation_outline(4), lambda prompt: next(replies, None) or turns_reply(prompt))
+    doc = generate_document("healthy soil", 1, "eng", "m", doc_type="conversation")
+
+    assert len(calls) == 1 + 4 + 2
+    assert {turn["speaker"] for turn in doc["sections"][0]["turns"]} == {"Asha", "Dr Rao"}
+
+
+def test_speaker_names_keep_the_title_script_in_a_mixed_conversation(fake_llm):
+    hindi_speakers = [{"name": "आशा", "role": "किसान"}, {"name": "डॉ. राव", "role": "मृदा वैज्ञानिक"}]
+    data = json.loads(outline(4, title="स्वस्थ मिट्टी", heading="भाग"))
+    data["speakers"] = hindi_speakers
+    data["sections"][1]["heading"] = data["sections"][3]["heading"] = "Part"
+
+    def reply(prompt):
+        sentence = HINDI if "Hindi" in prompt.split("Return only JSON")[0].split("- Plain text")[0] else ENGLISH
+        return turns_reply(prompt, names=("आशा", "डॉ. राव"), sentence=sentence)
+
+    fake_llm(json.dumps(data), reply)
+    doc = generate_document("healthy soil", 1, {"hin": 50, "eng": 50}, "m", doc_type="conversation")
+
+    assert [s["language"] for s in doc["sections"]] == ["hin", "eng", "hin", "eng"]
+    assert all(turn["speaker"] in ("आशा", "डॉ. राव") for s in doc["sections"] for turn in s["turns"])
