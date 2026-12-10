@@ -91,3 +91,63 @@ def test_mixed_document_sets_each_section_in_its_own_font(output_dir):
     pdf = (output_dir / "document.pdf").read_bytes()
 
     assert b"NotoSansDevanagari" in pdf and b"NotoNaskhArabic" in pdf
+
+
+def test_qa_document_pdf(output_dir):
+    doc = {"title": "जल चक्र", "sections": [{
+        "heading": "मूल बातें", "language": "hin", "paragraphs": [], "list": [], "table": None,
+        "pairs": [{"question": "बारिश क्यों होती है?", "answer": "बादल भारी हो जाते हैं। बूँदें नीचे गिरती हैं।"}] * 12,
+    }]}
+    output.save_document_pdf(doc, "hin")
+    assert (output_dir / "document.pdf").stat().st_size > 1000
+
+
+def page_count(path):
+    import pypdfium2
+
+    pdf = pypdfium2.PdfDocument(str(path))
+    count = len(pdf)
+    pdf.close()
+    return count
+
+
+def test_fit_scale_finds_the_size_that_gives_the_target_pages():
+    # A made-up document that takes 9 pages at normal size and gains a page for every 5% larger type
+    pages = lambda scale: 9 + int((scale - 1) * 20)
+
+    scale = output.fit_scale(pages, 10)
+    assert pages(scale) == 10 and 1 < scale <= output.MAX_SCALE
+    assert output.fit_scale(pages, 9) == 1.0
+
+
+def test_fit_scale_settles_for_the_closest_count_within_its_limits():
+    assert output.fit_scale(lambda scale: 3, 10) == 1.0
+
+    # Several sizes give the closest count; the one nearest normal size wins
+    pages = lambda scale: 30 if scale > 0.9 else 28
+    scale = output.fit_scale(pages, 10)
+    assert pages(scale) == 28 and scale == 0.8875
+
+
+def test_document_pdf_lands_on_the_pages_it_was_written_for(output_dir):
+    doc = {"title": "The Water Cycle", "sections": [
+        {"heading": f"Part {i}", "paragraphs": ["Water evaporates from the sea and falls again as rain. " * 18] * 2,
+         "list": [], "table": None}
+        for i in range(1, 7)
+    ]}
+    output.save_document_pdf(doc, "eng", fit=False)
+    natural = page_count(output_dir / "document.pdf")
+
+    doc["pages"] = natural + 1
+    output.save_document_pdf(doc, "eng")
+    assert page_count(output_dir / "document.pdf") == natural + 1
+
+
+def test_conversation_document_pdf(output_dir):
+    doc = {"title": "Healthy Soil", "sections": [{
+        "heading": "Opening", "language": "eng", "paragraphs": [], "list": [], "table": None,
+        "turns": [{"speaker": "Asha", "text": "Why is my soil so hard this year?"},
+                  {"speaker": "Dr Rao", "text": "It has lost organic matter. Compost will help."}] * 6,
+    }]}
+    output.save_document_pdf(doc, "eng")
+    assert page_count(output_dir / "document.pdf") == 1

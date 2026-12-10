@@ -32,8 +32,80 @@ FULL_STOPS = {"hin": "।", "nep": "।", "ben": "।", "pan": "।", "urd": "۔
 WIDE_PUNCTUATION = {"，": ",", "：": ":", "；": ";", "！": "!", "？": "?", "（": "(", "）": ")"}
 
 MARKDOWN = re.compile(r"\*\*|__|`|^#+\s*")
+# *Camellia sinensis* -> Camellia sinensis, while "5 * 3" is left alone
+ITALICS = re.compile(r"(?<![\w*])\*(?=\S)([^*]+?)(?<=\S)\*(?![\w*])")
+# A full stop typed twice ("होगा।।")
+REPEATED_STOPS = re.compile(r"([।۔])\1+")
 
 ROMAN_NUMERALS = [(50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+
+# What each kind of document is made of. Only articles and reports have tables and lists;
+# a Q&A section holds question and answer pairs instead of paragraphs.
+DOCUMENT_TYPES = {
+    "article": {
+        "name": "Article",
+        "description": "Expository long-form text with tables and lists",
+        "noun": "article",
+        "reader": "for an educated general reader",
+        "structure": "The first section introduces the topic and the last section is the conclusion. "
+                     "Every section in between covers a different aspect of the topic, with no overlap.",
+        "style": "Use concrete facts, examples and figures. Don't repeat what the other sections cover.",
+        "elements": True,
+        "unit": "paragraphs",
+    },
+    "report": {
+        "name": "Report",
+        "description": "Executive summary, quantified findings, recommendations",
+        "noun": "report",
+        "reader": "for decision makers who need the facts quickly",
+        "structure": "The first section is an executive summary of the main findings and the last section gives "
+                     "recommendations. Every section in between presents one finding, with no overlap.",
+        "style": "Write in a formal, neutral tone. Support each point with specific figures, comparisons or examples. "
+                 "Don't repeat what the other sections cover.",
+        "elements": True,
+        "unit": "paragraphs",
+    },
+    "story": {
+        "name": "Story",
+        "description": "Narrative scenes with characters and dialogue",
+        "noun": "story",
+        "reader": "for general readers",
+        "structure": "Each section is one scene, in the order they happen. The first introduces the main characters "
+                     "and the setting, and the last resolves the story. Name the main characters in the summaries.",
+        "style": "Write vivid narrative prose, with dialogue where it fits. Keep the characters, names and events "
+                 "consistent with the outline, and don't sum up the scene at the end.",
+        "elements": False,
+        "unit": "paragraphs",
+    },
+    "qa": {
+        "name": "Q&A",
+        "description": "Question-answer pairs for instruction tuning",
+        "noun": "question-and-answer guide",
+        "reader": "for someone learning about the topic",
+        "structure": "Each section groups questions on one theme, from the basics in the first section to more "
+                     "advanced questions in the last.",
+        "style": "Ask the questions a learner would really ask. Answer each one directly in its first sentence, "
+                 "then add detail or an example.",
+        "elements": False,
+        "unit": "pairs",
+    },
+    "conversation": {
+        "name": "Conversation",
+        "description": "Multi-turn dialogue between 2 to 3 named speakers",
+        "noun": "conversation",
+        "reader": "between two or three people with different roles or views",
+        "structure": "Each section is one stage of the conversation, in order: the first opens it and the last wraps "
+                     "it up.",
+        "style": "Write natural spoken turns that answer and build on each other, with concrete details. Keep each "
+                 "speaker's role and voice consistent, and don't add stage directions or narration.",
+        "elements": False,
+        "unit": "turns",
+    },
+}
+
+MIN_ANSWER_SENTENCES = 2
+# A section with less than this share of the words it was asked for is written again
+MIN_WORD_SHARE = 0.7
 
 
 def section_count(pages):
@@ -61,7 +133,26 @@ def to_roman(number):
 
 
 def paragraph_count(words):
-    return max(2, min(5, round(words / 90)))
+    # One paragraph is about 90 words, so a 1-page document's short sections get just one
+    return max(1, min(5, round(words / 90)))
+
+
+def pair_count(words):
+    # A question with a 2 to 4 sentence answer runs to about 70 words
+    return max(2, min(8, round(words / 70)))
+
+
+def turn_count(words):
+    # A spoken turn of 1 to 4 sentences runs to about 40 words
+    return max(3, min(14, round(words / 40)))
+
+
+def unit_count(unit, words):
+    return {"paragraphs": paragraph_count, "pairs": pair_count, "turns": turn_count}[unit](words)
+
+
+def word_count(texts):
+    return sum(len(text.split()) for text in texts)
 
 
 def clean_text(text, language_code):
@@ -71,6 +162,8 @@ def clean_text(text, language_code):
         text = text.replace(wide, narrow)
 
     text = MARKDOWN.sub("", text.strip())
+    text = ITALICS.sub(r"\1", text)
+    text = REPEATED_STOPS.sub(r"\1", text)
 
     if language_code != "eng":
         text = drop_english_glosses(text, language_code)
@@ -115,11 +208,12 @@ def sentence_count(text):
 
 def stray_latin_words(text, language_code):
     # Lowercase Latin words in a non-English text are slips like romanised Hindi ("jiska"),
-    # while names and acronyms (Newton, GW) start with a capital and are allowed
+    # while names and acronyms (Newton, GW) start with a capital and are allowed.
+    # Split at hyphens too, to catch English glued to a case ending ("monsoon-ஐ")
     if language_code == "eng":
         return []
 
-    words = (word.strip(PUNCTUATION_AROUND_WORDS) for word in text.split())
+    words = (word.strip(PUNCTUATION_AROUND_WORDS) for word in re.split(r"[\s\-‐–]+", text))
     return [word for word in words if len(word) >= 3 and word.islower() and all(in_script(c, "eng") for c in word)]
 
 
@@ -165,7 +259,7 @@ def section_languages(count, mix):
     return languages
 
 
-def outline_language_rule(languages):
+def outline_language_rule(languages, noun="article"):
     if len(set(languages)) == 1:
         return f"{language_rule(languages[0])} This applies to the title, headings and summaries."
 
@@ -173,14 +267,19 @@ def outline_language_rule(languages):
         f"{i}. {LANG_CODE_MAP[code]} ({SCRIPT_NAMES[code]} script)" for i, code in enumerate(languages, 1)
     )
 
-    return f"""The article switches language between sections. Write the title in {LANG_CODE_MAP[languages[0]]}, and
+    return f"""The {noun} switches language between sections. Write the title in {LANG_CODE_MAP[languages[0]]}, and
 write each section's heading and summary entirely in the language listed for it, apart from names, acronyms and
 numbers:
 {per_section}"""
 
 
-def outline_schema(count):
-    return {
+def outline_schema(count, elements=True, speakers=False):
+    properties = {"heading": {"type": "string"}, "summary": {"type": "string"}}
+
+    if elements:
+        properties["element"] = {"type": "string", "enum": ["table", "list", "none"]}
+
+    schema = {
         "type": "object",
         "properties": {
             "title": {"type": "string"},
@@ -188,43 +287,52 @@ def outline_schema(count):
                 "type": "array",
                 "minItems": count,
                 "maxItems": count,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "heading": {"type": "string"},
-                        "summary": {"type": "string"},
-                        "element": {"type": "string", "enum": ["table", "list", "none"]}
-                    },
-                    "required": ["heading", "summary", "element"]
-                }
+                "items": {"type": "object", "properties": properties, "required": list(properties)}
             }
         },
         "required": ["title", "sections"]
     }
+
+    if speakers:
+        speaker = {"type": "object", "properties": {"name": {"type": "string"}, "role": {"type": "string"}},
+                   "required": ["name", "role"]}
+        schema["properties"]["speakers"] = {"type": "array", "items": speaker, "minItems": 2, "maxItems": 3}
+        schema["required"].append("speakers")
+
+    return schema
 
 
 def elements_wanted(count):
     return max(1, round(max(1, count - 2) / 3))
 
 
-def outline_prompt(topic, pages, count, languages):
-    wanted = elements_wanted(count)
+def outline_prompt(topic, pages, count, languages, doc_type="article"):
+    kind = DOCUMENT_TYPES[doc_type]
     summary_length = " (under 15 words)" if is_long(count) else ""
 
-    return f"""
-Plan a {pages}-page article about "{topic}" for an educated general reader.
-
-Plan exactly {count} sections:
-- The first section introduces the topic and the last section is the conclusion.
-- Every section in between covers a different aspect of the topic, with no overlap.
-- For each section give a short heading, a one-sentence summary of what it covers{summary_length}, and an "element":
+    if kind["elements"]:
+        wanted = elements_wanted(count)
+        parts = f"""- For each section give a short heading, a one-sentence summary of what it covers{summary_length}, and an "element":
   "table" if the section has facts that fit rows and columns (comparisons, figures, timelines, types),
   "list" if it has steps, examples, causes, effects or tips, otherwise "none".
-- In the sections between the introduction and the conclusion, use "table" for exactly {wanted} and "list" for
-  exactly {wanted}, spread through the article rather than side by side. Every other section is "none".
+- In the sections between the first and the last, use "table" for exactly {wanted} and "list" for exactly {wanted},
+  spread through the {kind['noun']} rather than side by side. Every other section is "none"."""
+    else:
+        parts = f"- For each section give a short heading and a one-sentence summary of what it covers{summary_length}."
+
+    if kind["unit"] == "turns":
+        parts += ('\n- Name 2 or 3 speakers ("speakers") with a short role for each, such as a farmer and a soil '
+                  "scientist. Write the names and roles in the same language as the title.")
+
+    return f"""
+Plan a {pages}-page {kind['noun']} about "{topic}" {kind['reader']}.
+
+Plan exactly {count} sections:
+- {kind['structure']}
+{parts}
 - Don't number the headings.
 
-{outline_language_rule(languages)}
+{outline_language_rule(languages, kind['noun'])}
 Return only JSON.
 """
 
@@ -268,8 +376,9 @@ def ensure_variety(plans):
     return plans
 
 
-def parse_outline(raw, count, languages):
+def parse_outline(raw, count, languages, doc_type="article"):
     languages = [languages] * count if isinstance(languages, str) else languages
+    elements = DOCUMENT_TYPES[doc_type]["elements"]
     data = parse_json(raw)
 
     if not data or not isinstance(data.get("sections"), list):
@@ -284,7 +393,7 @@ def parse_outline(raw, count, languages):
         code = languages[len(plans)]
         heading = drop_section_number(clean_label(section.get("heading", ""), code), len(plans) + 1)
         summary = clean_text(section.get("summary", ""), code)
-        element = section.get("element") if section.get("element") in ("table", "list") else "none"
+        element = section.get("element") if elements and section.get("element") in ("table", "list") else "none"
 
         if heading:
             plans.append({"heading": heading, "summary": summary, "element": element, "language": code})
@@ -298,18 +407,41 @@ def parse_outline(raw, count, languages):
     ):
         return None
 
-    return {"title": title, "sections": ensure_variety(plans)}
+    outline = {"title": title, "sections": ensure_variety(plans) if elements else plans}
+
+    if DOCUMENT_TYPES[doc_type]["unit"] == "turns":
+        outline["speakers"] = parse_speakers(data.get("speakers"), languages[0])
+
+        if len(outline["speakers"]) < 2:
+            return None
+
+    return outline
 
 
-def make_outline(topic, pages, mix, model):
+def parse_speakers(speakers, language_code):
+    found = {}
+
+    for speaker in speakers if isinstance(speakers, list) else []:
+        if isinstance(speaker, dict):
+            name = clean_label(speaker.get("name", ""), language_code)
+
+            if name and name not in found:
+                found[name] = clean_text(speaker.get("role", ""), language_code)
+
+    return [{"name": name, "role": role} for name, role in found.items()][:3]
+
+
+def make_outline(topic, pages, mix, model, doc_type="article"):
     count = section_count(pages)
     languages = section_languages(count, mix)
-    prompt = outline_prompt(topic, pages, count, languages)
+    prompt = outline_prompt(topic, pages, count, languages, doc_type)
+    kind = DOCUMENT_TYPES[doc_type]
+    schema = outline_schema(count, kind["elements"], kind["unit"] == "turns")
 
     for _ in range(ATTEMPTS):
         # About 100 tokens per section in the heaviest scripts
-        raw = ask(prompt, model, outline_schema(count), max(2000, 100 * count), context_for(count))
-        outline = parse_outline(raw, count, languages)
+        raw = ask(prompt, model, schema, max(2000, 100 * count), context_for(count))
+        outline = parse_outline(raw, count, languages, doc_type)
 
         if outline:
             return outline
@@ -348,6 +480,34 @@ def section_schema(paragraphs, element):
     return {"type": "object", "properties": properties, "required": list(properties)}
 
 
+def turns_schema(turns, names):
+    turn = {
+        "type": "object",
+        "properties": {"speaker": {"type": "string", "enum": names}, "text": {"type": "string"}},
+        "required": ["speaker", "text"]
+    }
+
+    return {
+        "type": "object",
+        "properties": {"turns": {"type": "array", "items": turn, "minItems": turns, "maxItems": turns}},
+        "required": ["turns"]
+    }
+
+
+def pairs_schema(pairs):
+    pair = {
+        "type": "object",
+        "properties": {"question": {"type": "string"}, "answer": {"type": "string"}},
+        "required": ["question", "answer"]
+    }
+
+    return {
+        "type": "object",
+        "properties": {"pairs": {"type": "array", "items": pair, "minItems": pairs, "maxItems": pairs}},
+        "required": ["pairs"]
+    }
+
+
 ELEMENT_RULES = {
     "list": '- Also give a bullet list ("items") of 3 to 6 short points, under 15 words each, '
             "that add details the paragraphs don't already give.",
@@ -357,7 +517,9 @@ ELEMENT_RULES = {
 }
 
 
-def section_prompt(outline, index, paragraphs, words, language_code):
+def section_prompt(outline, index, size, words, language_code, doc_type="article"):
+    # size is the number of paragraphs, or of question and answer pairs in a Q&A
+    kind = DOCUMENT_TYPES[doc_type]
     plan = outline["sections"][index]
 
     # Long outlines list headings only, to keep the prompt small
@@ -367,16 +529,28 @@ def section_prompt(outline, index, paragraphs, words, language_code):
         for i, section in enumerate(outline["sections"], 1)
     )
 
-    return f"""
-You are writing one section of the article "{outline['title']}".
+    if kind["unit"] == "pairs":
+        body = (f'- Write {size} questions ("pairs"), each with an answer of 2 to 4 complete sentences, '
+                f"about {words} words in total.")
+    elif kind["unit"] == "turns":
+        speakers = ", ".join(f"{speaker['name']} ({speaker['role']})" for speaker in outline["speakers"])
+        body = (f"- The speakers are {speakers}.\n"
+                f'- Write the next {size} turns ("turns"), about {words} words in total. Each turn gives the '
+                "speaker's name exactly as listed and what they say, in 1 to 4 sentences. The speakers take turns, "
+                "and nobody speaks twice in a row.")
+    else:
+        body = f"- Write {size} paragraphs, about {words} words in total. Each paragraph has 4 to 6 complete sentences."
 
-Outline of the whole article:
+    return f"""
+You are writing one section of the {kind['noun']} "{outline['title']}".
+
+Outline of the whole {kind['noun']}:
 {contents}
 
 Write section {index + 1}, "{plan['heading']}". It covers: {plan['summary']}
 
-- Write {paragraphs} paragraphs, about {words} words in total. Each paragraph has 4 to 6 complete sentences.
-- Use concrete facts, examples and figures. Don't repeat what the other sections cover.
+{body}
+- {kind['style']}
 - Don't repeat the heading, and don't start with phrases like "In this section".
 {ELEMENT_RULES[plan['element']]}
 - {language_rule(language_code)}
@@ -406,7 +580,7 @@ def clean_table(table, language_code):
     return {"headers": headers, "rows": rows}
 
 
-def parse_section(raw, plan, language_code):
+def parse_section(raw, plan, language_code, unit="paragraphs"):
     data = parse_json(raw)
 
     if not data:
@@ -415,27 +589,97 @@ def parse_section(raw, plan, language_code):
     paragraphs = [clean_text(p, language_code) for p in data.get("paragraphs") or [] if isinstance(p, str)]
     items = [clean_label(item, language_code) for item in data.get("items") or [] if isinstance(item, str)]
 
-    return {
+    section = {
         "heading": plan["heading"],
         "paragraphs": [p for p in paragraphs if p],
         "list": [item for item in items if item] if plan["element"] == "list" else [],
         "table": clean_table(data.get("table"), language_code) if plan["element"] == "table" else None
     }
 
+    if unit == "pairs":
+        section["pairs"] = clean_pairs(data.get("pairs"), language_code)
 
-def section_problems(section, plan, paragraphs, language_code):
+    if unit == "turns":
+        section["turns"] = clean_turns(data.get("turns"), language_code)
+
+    return section
+
+
+def clean_pairs(pairs, language_code):
+    cleaned = []
+
+    for pair in pairs if isinstance(pairs, list) else []:
+        if not isinstance(pair, dict):
+            continue
+
+        question = clean_label(pair.get("question", ""), language_code)
+        answer = clean_text(pair.get("answer", ""), language_code)
+
+        if question and answer:
+            cleaned.append({"question": question, "answer": answer})
+
+    return cleaned
+
+
+def clean_turns(turns, language_code):
+    cleaned = []
+
+    for turn in turns if isinstance(turns, list) else []:
+        if not isinstance(turn, dict):
+            continue
+
+        speaker = clean_label(turn.get("speaker", ""), language_code)
+        text = clean_text(turn.get("text", ""), language_code)
+
+        if speaker and text:
+            cleaned.append({"speaker": speaker, "text": text})
+
+    return cleaned
+
+
+def section_text(section):
+    # Everything a reader sees in the section's body, for the language checks. Speaker names are left out,
+    # because in a mixed document they keep the script of the title
+    pairs = section.get("pairs") or []
+    turns = section.get("turns") or []
+    return (section["paragraphs"] + [text for pair in pairs for text in (pair["question"], pair["answer"])]
+            + [turn["text"] for turn in turns])
+
+
+def section_problems(section, plan, size, language_code, words=None, speakers=None):
     problems = []
+    body = section_text(section)
 
-    if not section["paragraphs"] or not in_language(" ".join(section["paragraphs"]), language_code):
+    if not body or not in_language(" ".join(body), language_code):
         problems.append("wrong language")
 
-    if len(section["paragraphs"]) < paragraphs:
-        problems.append("too few paragraphs")
+    if words and word_count(body) < MIN_WORD_SHARE * words:
+        problems.append("too short")
 
-    if any(sentence_count(p) < MIN_PARAGRAPH_SENTENCES for p in section["paragraphs"]):
-        problems.append("paragraphs too short")
+    if "turns" in section:
+        if len(section["turns"]) < size:
+            problems.append("too few turns")
 
-    if stray_latin_words(" ".join(section["paragraphs"] + section["list"]), language_code):
+        said = {turn["speaker"] for turn in section["turns"]}
+
+        if speakers and not said <= set(speakers):
+            problems.append("unknown speaker")
+        elif len(said) < 2:
+            problems.append("only one speaker")
+    elif "pairs" in section:
+        if len(section["pairs"]) < size:
+            problems.append("too few questions")
+
+        if any(sentence_count(pair["answer"]) < MIN_ANSWER_SENTENCES for pair in section["pairs"]):
+            problems.append("answers too short")
+    else:
+        if len(section["paragraphs"]) < size:
+            problems.append("too few paragraphs")
+
+        if any(sentence_count(p) < MIN_PARAGRAPH_SENTENCES for p in section["paragraphs"]):
+            problems.append("paragraphs too short")
+
+    if stray_latin_words(" ".join(body + section["list"]), language_code):
         problems.append("stray Latin words")
 
     if plan["element"] == "list" and len(section["list"]) < 3:
@@ -479,8 +723,7 @@ def strip_foreign_letters(section, language_code):
         return " ".join(kept.split())
 
     table = section["table"]
-
-    return {
+    stripped = {
         **section,
         "paragraphs": [strip(p) for p in section["paragraphs"]],
         "list": [strip(item) for item in section["list"]],
@@ -488,22 +731,36 @@ def strip_foreign_letters(section, language_code):
                   "rows": [[strip(cell) for cell in row] for row in table["rows"]]} if table else None
     }
 
+    if "pairs" in section:
+        stripped["pairs"] = [{"question": strip(p["question"]), "answer": strip(p["answer"])} for p in section["pairs"]]
 
-def write_section(outline, index, words, language_code, model):
+    if "turns" in section:
+        stripped["turns"] = [{"speaker": t["speaker"], "text": strip(t["text"])} for t in section["turns"]]
+
+    return stripped
+
+
+def write_section(outline, index, words, language_code, model, doc_type="article", progress=None):
     plan = outline["sections"][index]
-    paragraphs = paragraph_count(words)
-    prompt = section_prompt(outline, index, paragraphs, words, language_code)
+    unit = DOCUMENT_TYPES[doc_type]["unit"]
+    size = unit_count(unit, words)
+    speakers = [speaker["name"] for speaker in outline.get("speakers", [])]
+    prompt = section_prompt(outline, index, size, words, language_code, doc_type)
+    schema = {
+        "paragraphs": lambda: section_schema(size, plan["element"]),
+        "pairs": lambda: pairs_schema(size),
+        "turns": lambda: turns_schema(size, speakers),
+    }[unit]()
     tries = []
 
     for _ in range(ATTEMPTS):
-        context = context_for(len(outline["sections"]))
-        raw = ask(prompt, model, section_schema(paragraphs, plan["element"]), 3000, context)
-        section = parse_section(raw, plan, language_code)
+        raw = ask(prompt, model, schema, 3000, context_for(len(outline["sections"])))
+        section = parse_section(raw, plan, language_code, unit)
 
         if section is None:
             continue
 
-        problems = section_problems(section, plan, paragraphs, language_code)
+        problems = section_problems(section, plan, size, language_code, words, speakers)
 
         if not problems:
             return section
@@ -516,7 +773,7 @@ def write_section(outline, index, words, language_code, model):
     if not usable:
         for section, _ in tries:
             section = strip_foreign_letters(section, language_code)
-            problems = section_problems(section, plan, paragraphs, language_code)
+            problems = section_problems(section, plan, size, language_code, words, speakers)
 
             if "wrong language" not in problems:
                 usable.append((section, problems + ["stray letters from another script removed"]))
@@ -528,7 +785,10 @@ def write_section(outline, index, words, language_code, model):
         )
 
     best, best_problems = min(usable, key=lambda attempt: len(attempt[1]))
-    print(f"  Warning: kept the best of {ATTEMPTS} tries for \"{plan['heading']}\" ({', '.join(best_problems)})")
+    (progress or print_progress)({
+        "event": "warning",
+        "message": f"kept the best of {ATTEMPTS} tries for \"{plan['heading']}\" ({', '.join(best_problems)})"
+    })
 
     # Keep the parts that passed, so the document stays well formed
     if "table incomplete" in best_problems or "table in wrong language" in best_problems:
@@ -550,24 +810,55 @@ def ask(prompt, model, schema, max_tokens, context=None):
     return raw
 
 
-def generate_document(topic, pages, language, model):
+def document_stats(document):
+    sections = document["sections"]
+
+    return {
+        "sections": len(sections),
+        "words": sum(len(text.split()) for section in sections for text in section_text(section)),
+        "lists": sum(bool(section.get("list")) for section in sections),
+        "tables": sum(bool(section.get("table")) for section in sections),
+        "questions": sum(len(section.get("pairs") or []) for section in sections),
+        "turns": sum(len(section.get("turns") or []) for section in sections),
+    }
+
+
+def print_progress(event):
+    # CLI progress output; the web app passes its own callback
+    if event["event"] == "outline":
+        print(f"Outline ready: \"{event['title']}\", {len(event['sections'])} sections")
+    elif event["event"] == "writing":
+        print(f"  Writing section {event['index'] + 1} of {event['count']}: {event['heading']}")
+    elif event["event"] == "warning":
+        print(f"  Warning: {event['message']}")
+
+
+def generate_document(topic, pages, language, model, doc_type="article", progress=print_progress):
     mix = as_mix(language)
-    outline = make_outline(topic, pages, mix, model)
+    outline = make_outline(topic, pages, mix, model, doc_type)
     count = len(outline["sections"])
     words = pages * WORDS_PER_PAGE // count
 
-    print(f"Outline ready: \"{outline['title']}\", {count} sections")
+    progress({"event": "outline", "title": outline["title"], "speakers": outline.get("speakers", []), "sections": [
+        {"heading": plan["heading"], "language": plan["language"], "element": plan["element"]}
+        for plan in outline["sections"]
+    ]})
 
     sections = []
 
     for index, plan in enumerate(outline["sections"]):
-        print(f"  Writing section {index + 1} of {count}: {plan['heading']}")
+        progress({"event": "writing", "index": index, "count": count, "heading": plan["heading"]})
         # Don't let a table eat more than a third of a short section
         budget = words - min(ELEMENT_WORDS[plan["element"]], words // 3)
-        section = write_section(outline, index, budget, plan["language"], model)
+        section = write_section(outline, index, budget, plan["language"], model, doc_type, progress)
         sections.append({**section, "language": plan["language"]})
+        progress({"event": "section", "index": index, "section": sections[-1]})
 
-    document = {"title": outline["title"], "topic": topic, "language": ",".join(mix), "sections": sections}
+    document = {"title": outline["title"], "topic": topic, "type": doc_type, "pages": pages,
+                "language": ",".join(mix), "sections": sections}
+
+    if "speakers" in outline:
+        document["speakers"] = outline["speakers"]
 
     if len(mix) > 1:
         document["mix"] = mix

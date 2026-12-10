@@ -17,8 +17,9 @@ from scripts import detect_language, in_script
 
 
 def output_path(filename):
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    return os.path.join(OUTPUT_DIR, filename)
+    path = os.path.join(OUTPUT_DIR, filename)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
 
 
 def save_txt(data, filename="dataset.txt"):
@@ -226,6 +227,11 @@ LIST_INDENT = 12
 
 # A heading plus about four lines; with less room left it moves to the next page
 HEADING_ROOM = 100
+# A question plus two lines of its answer
+QUESTION_ROOM = 60
+# Type scale limits when fitting to a page count
+MIN_SCALE = 0.85
+MAX_SCALE = 1.2
 
 
 def save_document_json(document, filename="document.json"):
@@ -233,28 +239,37 @@ def save_document_json(document, filename="document.json"):
         json.dump(document, f, ensure_ascii=False, indent=2)
 
 
-def document_styles(language_code):
+def document_styles(language_code, scale=1.0):
     base = getSampleStyleSheet()
     rtl = language_code in RTL_LANGUAGES
 
-    title = make_style("DocTitle", language_code, 22, base["Title"])
+    def style(name, size, parent):
+        return make_style(name, language_code, size * scale, base[parent])
+
+    title = style("DocTitle", 22, "Title")
     title.textColor = ACCENT
-    title.spaceAfter = 18
+    title.spaceAfter = 18 * scale
 
-    heading = make_style("DocHeading", language_code, 15, base["Heading2"])
+    heading = style("DocHeading", 15, "Heading2")
     heading.textColor = ACCENT
-    heading.spaceBefore = 14
-    heading.spaceAfter = 6
+    heading.spaceBefore = 14 * scale
+    heading.spaceAfter = 6 * scale
 
-    body = make_style("DocBody", language_code, 11, base["Normal"])
+    body = style("DocBody", 11, "Normal")
     body.alignment = TA_RIGHT if rtl else TA_JUSTIFY
 
-    cell = make_style("DocCell", language_code, 10, base["Normal"])
+    cell = style("DocCell", 10, "Normal")
 
-    header = make_style("DocHeader", language_code, 10, base["Normal"])
+    header = style("DocHeader", 10, "Normal")
     header.textColor = colors.white
 
-    return {"title": title, "heading": heading, "body": body, "cell": cell, "header": header}
+    # Questions and speaker names. Most Indic fonts here have no bold, so they also stand out by colour
+    label = style("DocLabel", 11, "Normal")
+    label.textColor = ACCENT
+    label.spaceBefore = 4 * scale
+    label.spaceAfter = 2 * scale
+
+    return {"title": title, "heading": heading, "body": body, "cell": cell, "header": header, "label": label}
 
 
 def bullet_list(items, style, language_code, width):
@@ -315,15 +330,17 @@ def table_start_height(table, width, rows=3):
     return sum(table._rowHeights[:rows]) + 4
 
 
-def save_document_pdf(document, language_code, filename="document.pdf"):
-    path = output_path(filename)
+def document_elements(document, language_code, width, scale=1.0):
+    styles_by_language = {}
+
+    def styles_for(code):
+        return styles_by_language.setdefault(code, document_styles(code, scale))
+
     title = str(document.get("title") or "")
+    elements = paragraphs(title, styles_for(language_code)["title"], language_code, width, bold=True)
 
-    doc = SimpleDocTemplate(path, leftMargin=56, rightMargin=56, topMargin=56, bottomMargin=56, title=title)
-    styles_by_language = {language_code: document_styles(language_code)}
-    width = doc.width
-
-    elements = paragraphs(title, styles_by_language[language_code]["title"], language_code, width, bold=True)
+    def gap(points):
+        elements.append(Spacer(1, points * scale))
 
     for section in document.get("sections") or []:
         if not isinstance(section, dict):
@@ -331,30 +348,89 @@ def save_document_pdf(document, language_code, filename="document.pdf"):
 
         # Sections can be in different languages
         code = section.get("language") if section.get("language") in FONT_FILES else language_code
-        styles = styles_by_language.setdefault(code, document_styles(code))
+        styles = styles_for(code)
 
         if section.get("heading"):
-            elements.append(CondPageBreak(HEADING_ROOM))
+            elements.append(CondPageBreak(HEADING_ROOM * scale))
             elements.extend(paragraphs(str(section["heading"]), styles["heading"], code, width, bold=True))
 
         for text in section.get("paragraphs") or []:
             elements.extend(paragraphs(str(text), styles["body"], code, width))
-            elements.append(Spacer(1, 8))
+            gap(8)
+
+        # Q&A pairs and conversation turns: a label line, then the text under it
+        labelled = [(pair.get("question", ""), pair.get("answer", "")) for pair in section.get("pairs") or []
+                    if isinstance(pair, dict)]
+        labelled += [(turn.get("speaker", ""), turn.get("text", "")) for turn in section.get("turns") or []
+                     if isinstance(turn, dict)]
+
+        for label, text in labelled:
+            # Keep a label from sitting alone at the bottom of a page
+            elements.append(CondPageBreak(QUESTION_ROOM * scale))
+            elements.extend(paragraphs(str(label), styles["label"], code, width, bold=True))
+            elements.extend(paragraphs(str(text), styles["body"], code, width))
+            gap(8)
 
         items = [str(item) for item in section.get("list") or [] if str(item).strip()]
 
         if items:
             elements.append(bullet_list(items, styles["body"], code, width))
-            elements.append(Spacer(1, 8))
+            gap(8)
 
         table = section.get("table")
 
         if isinstance(table, dict) and table.get("headers"):
             data = data_table(table, styles, code, width)
             elements.append(CondPageBreak(table_start_height(data, width)))
-            elements.append(Spacer(1, 4))
+            gap(4)
             elements.append(data)
-            elements.append(Spacer(1, 12))
+            gap(12)
 
-    doc.build(elements)
+    return elements
+
+
+def build_document_pdf(document, language_code, path, scale=1.0):
+    """Typeset the document into path and return its number of pages."""
+    doc = SimpleDocTemplate(path, leftMargin=56, rightMargin=56, topMargin=56, bottomMargin=56,
+                            title=str(document.get("title") or ""))
+    doc.build(document_elements(document, language_code, doc.width, scale))
+    return doc.page
+
+
+def fit_scale(count_pages, target):
+    """Find a type scale that gives the target number of pages, or the closest one can get."""
+    tried = {1.0: count_pages(1.0)}
+
+    if tried[1.0] == target:
+        return 1.0
+
+    low, high = (1.0, MAX_SCALE) if tried[1.0] < target else (MIN_SCALE, 1.0)
+
+    for _ in range(7):
+        middle = round((low + high) / 2, 4)
+        tried[middle] = count_pages(middle)
+
+        if tried[middle] == target:
+            return middle
+
+        if tried[middle] < target:
+            low = middle
+        else:
+            high = middle
+
+    # Closest page count, and on a tie the size nearest to normal
+    return min(tried, key=lambda scale: (abs(tried[scale] - target), abs(scale - 1)))
+
+
+def save_document_pdf(document, language_code, filename="document.pdf", fit=True):
+    """Write the PDF. With fit, scale the type (up to 20% either way) to hit the requested page count."""
+    path = output_path(filename)
+    target = document.get("pages") if fit else None
+
+    if not target:
+        build_document_pdf(document, language_code, path)
+        return path
+
+    scale = fit_scale(lambda scale: build_document_pdf(document, language_code, path, scale), target)
+    build_document_pdf(document, language_code, path, scale)
     return path

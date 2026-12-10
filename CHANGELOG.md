@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Web page
+
+- Write documents from a local web page with `python app.py`: pick the type, languages and their shares, the
+  subject, the length and the model, and see how many sections there will be and how they're split between languages
+- Watch the document page by page as it's written: each section is typeset when it's done, with thumbnails, an
+  enlarged view, an Outline tab showing where every section is up to, and a JSON tab. Wide screens show two pages
+  side by side
+- Stop a document part way, pick up a running document after reloading the page, and download any format, open or
+  delete finished documents from the list under "Documents" (saved in `outputs/web/`)
+- Light and dark themes, following the system setting until you switch
+- The server only answers on 127.0.0.1, refuses requests from other sites, and writes one document at a time
+
+### Document types
+
+- Choose what to write with `--doc-type` or at the new question: an `article` (as before), a `report` with an
+  executive summary, findings and recommendations, a `story` told in scenes with characters and dialogue, a `qa`
+  set of question and answer pairs stored as `"pairs"`, or a `conversation` between 2 or 3 named speakers, stored
+  as `"speakers"` and per-section `"turns"` in `document.json`
+- Check Q&A answers like paragraphs: the right script, no romanised words, at least 2 sentences each
+- Check conversation turns too: only the planned speakers, at least two of them in each section
+- Retry a section that comes back with less than 70% of the words it was asked for
+- Record the type in `document.json` as `"type"`
+- Remove single-asterisk markdown italics such as `*Camellia sinensis*`, and full stops typed twice (`।।`)
+- Catch English words glued to a case ending with a hyphen, such as "monsoon-ஐ" in Tamil, and retry the section
+
+### Files and page count
+
+- Save every document as PDF, Word (DOCX), JSON, JSONL, Markdown, HTML and plain text. JSONL has one training record
+  per section, question and answer pair, or section of a conversation. The Word file uses each script's font and
+  lays Urdu out right to left
+- Fit the PDF to the number of pages asked for by setting the type up to 20% larger or smaller. A 10-page document
+  that came out as 9 pages now has 10. Documents saved by the web page before this are fitted again when first opened
+- One-page documents stay on one page: short sections can now be a single paragraph
+
 ### Removed
 
 - The MP3 audio format, along with the gTTS dependency. It was the only part of the tool that needed the internet

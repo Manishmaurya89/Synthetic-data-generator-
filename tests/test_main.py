@@ -88,7 +88,7 @@ def test_every_format_is_written(output_dir, fake_generator):
 
 def test_document_settings():
     args = SimpleNamespace(langs=" HIN ", topic=" water cycle ", pages=None, mix=None)
-    assert main.document_settings_from_args(args) == ({"hin": 100}, "water cycle", 2)
+    assert main.document_settings_from_args(args) == ({"hin": 100}, "water cycle", 2, "article")
 
     args.pages = "3"
     assert main.document_settings_from_args(args)[2] == 3
@@ -104,10 +104,21 @@ def test_document_settings():
             main.document_settings_from_args(SimpleNamespace(langs=langs, topic="x", pages=pages, mix=mix))
 
 
+def test_document_types_on_the_command_line():
+    args = SimpleNamespace(langs="hin", topic="x", pages=None, mix=None, doc_type=" Story ")
+    assert main.document_settings_from_args(args)[3] == "story"
+
+    assert main.parse_doc_type("Q&A") == "qa"
+
+    with pytest.raises(ValueError):
+        main.parse_doc_type("poem")
+
+
 @pytest.mark.parametrize("argv", [
     ["--format", "document", "--langs", "hin", "--topic", "x"],
     ["--format", "document", "--langs", "hin", "--topic", "x", "--pages", "3"],
     ["--format", "document", "--langs", "hin,eng", "--mix", "50,50", "--topic", "x", "--pages", "3"],
+    ["--format", "document", "--doc-type", "qa", "--langs", "hin", "--topic", "x"],
     ["--langs", "hin", "--samples", "5", "--topic", "x", "--format", "txt"],
     [],
 ])
@@ -120,6 +131,7 @@ def test_valid_flag_combinations(monkeypatch, argv):
     ["--format", "document", "--topic", "x"],
     ["--format", "document", "--langs", "hin", "--topic", "x", "--samples", "5"],
     ["--langs", "hin", "--samples", "5", "--topic", "x", "--format", "txt", "--pages", "2"],
+    ["--langs", "hin", "--samples", "5", "--topic", "x", "--format", "txt", "--doc-type", "story"],
     ["--langs", "hin", "--topic", "x", "--format", "txt"],
 ])
 def test_invalid_flag_combinations(monkeypatch, argv):
@@ -136,15 +148,29 @@ def test_document_is_only_a_format_on_the_command_line():
         main.parse_format("document")
 
 
-def test_run_document_writes_json_and_pdf(output_dir, monkeypatch):
+def test_run_document_writes_every_format(output_dir, monkeypatch, capsys):
     doc = {
         "title": "जल चक्र", "topic": "जल चक्र", "language": "hin",
         "sections": [{"heading": "परिचय", "paragraphs": ["पानी भाप बनकर ऊपर उठता है। " * 8],
                       "list": ["वाष्पीकरण", "संघनन"], "table": {"headers": ["चरण", "स्थान"], "rows": [["वर्षा", "ज़मीन"]]}}],
     }
-    monkeypatch.setattr(main, "generate_document", lambda topic, pages, mix, model: doc)
+    monkeypatch.setattr(main, "generate_document", lambda topic, pages, mix, model, doc_type: doc)
 
     main.run_document({"hin": 100}, "जल चक्र", 1, "m")
 
     assert json.loads((output_dir / "document.json").read_text(encoding="utf-8")) == doc
     assert (output_dir / "document.pdf").stat().st_size > 1000
+    assert all((output_dir / f"document.{kind}").stat().st_size > 0 for kind in main.DOCUMENT_FORMATS)
+    assert "Saved document.pdf, .docx, .json, .jsonl, .md, .html, .txt" in capsys.readouterr().out
+
+
+def test_asks_for_the_document_type(monkeypatch):
+    answers = iter(["", "4", "5", "9"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    assert main.ask_doc_type() == "article"
+    assert main.ask_doc_type() == "qa"
+    assert main.ask_doc_type() == "conversation"
+
+    with pytest.raises(ValueError):
+        main.ask_doc_type()

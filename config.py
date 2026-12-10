@@ -20,6 +20,29 @@ LANG_CODE_MAP = {
     "sin": "Sinhala"
 }
 
+# Each language's name in its own script, shown in the web app
+NATIVE_NAMES = {
+    "eng": "English",
+    "hin": "हिन्दी",
+    "ben": "বাংলা",
+    "urd": "اردو",
+    "tam": "தமிழ்",
+    "tel": "తెలుగు",
+    "mar": "मराठी",
+    "guj": "ગુજરાતી",
+    "pan": "ਪੰਜਾਬੀ",
+    "mal": "മലയാളം",
+    "kan": "ಕನ್ನಡ",
+    "nep": "नेपाली",
+    "sin": "සිංහල"
+}
+
+# ISO 639-1 codes, for the lang attribute in HTML and Word files
+ISO_CODES = {
+    "eng": "en", "hin": "hi", "ben": "bn", "urd": "ur", "tam": "ta", "tel": "te", "mar": "mr",
+    "guj": "gu", "pan": "pa", "mal": "ml", "kan": "kn", "nep": "ne", "sin": "si"
+}
+
 # Script each language is written in, named in document prompts
 SCRIPT_NAMES = {
     "eng": "Latin",
